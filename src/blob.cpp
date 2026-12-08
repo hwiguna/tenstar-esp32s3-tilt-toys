@@ -410,29 +410,31 @@ static void IRAM_ATTR buildField() {
     }
 }
 
+// one screen line (byte-swapped RGB565) from the current density field
+static inline void IRAM_ATTR renderLine(int py_, uint16_t *dst) {
+  uint8_t L[FW + 2];
+  const int cy = py_ >> 1;
+  const uint8_t *A = fld[cy + 1], *B = fld[(py_ & 1) ? cy + 2 : cy];
+  for (int x = 0; x < FW + 2; x++) L[x] = (uint8_t)((3 * A[x] + B[x]) >> 2);
+  const uint8_t *S = shd[cy + 1];
+  for (int x = 0; x < FW; x++) {
+    const int v0 = (3 * L[x + 1] + L[x]) >> 2, v1 = (3 * L[x + 1] + L[x + 2]) >> 2;
+    const uint16_t *lt = lut[S[x + 1]];
+    dst[0] = lt[v0]; dst[1] = lt[v1];
+    dst += 2;
+  }
+}
+
 static void IRAM_ATTR renderFrame() {
   buildField();
   lcdCmd(0x2C);                                     // RAMWR - restarts at window origin
   gpio_set_level((gpio_num_t)PIN_DC, 1);
   spi_transaction_t *done;
-  static uint8_t L[FW + 2];
   for (int ch = 0; ch < NCHUNK; ch++) {
     int b = ch & 1;
     if (ch >= 2) spi_device_get_trans_result(lcd, &done, portMAX_DELAY);
-    uint16_t *dst = dmaBuf[b];
-    for (int ly = 0; ly < LINES_PER_CHUNK; ly++) {
-      const int py_ = ch * LINES_PER_CHUNK + ly;
-      const int cy = py_ >> 1;
-      const uint8_t *A = fld[cy + 1], *B = fld[(py_ & 1) ? cy + 2 : cy];
-      for (int x = 0; x < FW + 2; x++) L[x] = (uint8_t)((3 * A[x] + B[x]) >> 2);
-      const uint8_t *S = shd[cy + 1];
-      for (int x = 0; x < FW; x++) {
-        const int v0 = (3 * L[x + 1] + L[x]) >> 2, v1 = (3 * L[x + 1] + L[x + 2]) >> 2;
-        const uint16_t *lt = lut[S[x + 1]];
-        dst[0] = lt[v0]; dst[1] = lt[v1];
-        dst += 2;
-      }
-    }
+    for (int ly = 0; ly < LINES_PER_CHUNK; ly++)
+      renderLine(ch * LINES_PER_CHUNK + ly, dmaBuf[b] + ly * SW);
     if (calStage) {                                  // calibration bar overlay
       uint16_t *d = dmaBuf[b];
       for (int ly = 0; ly < LINES_PER_CHUNK; ly++) {
@@ -555,6 +557,61 @@ static void calConfirm() {
   computeAxes();
 }
 
+// ---------------- Capture mode (for making the README animation) ----------------
+// Serial 'C' enters capture mode (display paused, new bead), each 'X' advances the sim by
+// CAP_STEPS steps of a scripted tilt/shake demo and dumps the frame as "FRAME\n" + 240*135
+// big-endian RGB565 pixels, 'E' leaves capture mode.
+#define CAP_STEPS (SIM_HZ / 15)          // 15 fps animation
+static bool capMode = false;
+static uint32_t capStep = 0;
+
+// scripted tilt (in g, screen axes) and shake kick for demo time t (seconds)
+static void demoInput(float t, float &tx, float &ty, float &kick) {
+  tx = ty = 0; kick = 0;
+  if (t < 0.5f) return;                                        // rest
+  if (t < 4.5f) {                                              // roll it around the pan
+    const float a = (t - 0.5f) * (2 * PI / 4.0f);
+    tx = 0.09f * cosf(a); ty = 0.09f * sinf(a); return;
+  }
+  if (t < 5.0f) return;
+  if (t < 5.09f) { kick = 3.0f; return; }                      // sharp shake: splash
+  if (t < 6.8f) return;                                        // droplets drift apart
+  if (t < 9.3f) { tx = -0.06f; ty = 0.05f; return; }           // tilt: droplets gather and merge
+  tx = 0.08f; ty = -0.02f;                                     // merged bead rolls away
+}
+
+static void capFrame() {
+  for (int k = 0; k < CAP_STEPS; k++, capStep++) {
+    float tx, ty, kick;
+    demoInput(capStep / (float)SIM_HZ, tx, ty, kick);
+    const float m = sqrtf(tx * tx + ty * ty);
+    float gx = 0, gy = 0;
+    if (m > TILT_DEAD) {
+      const float a = min(TILT_MAX, (m - TILT_DEAD) / (TILT_FULL - TILT_DEAD)) * G_STEP / m;
+      gx = tx * a; gy = ty * a;
+    }
+    simStep(gx, gy, kick);
+  }
+  buildField();
+}
+
+// dump the current frame (resendable with 'D' if the host lost bytes)
+static void capDump() {
+  static uint16_t line[SW];
+  Serial.print("FRAME\n");
+  for (int y = 0; y < SH; y++) {
+    renderLine(y, line);
+    const uint8_t *p = (const uint8_t *)line;
+    size_t left = sizeof(line);
+    while (left) {                                   // the USB FIFO can accept less than asked
+      const size_t n = Serial.write(p, left);
+      p += n; left -= n;
+      if (!n) { esp_task_wdt_reset(); delay(1); }
+    }
+  }
+  Serial.flush();
+}
+
 // ---------------- Setup / loop ----------------
 void setup() {
   Serial.begin(115200);
@@ -591,7 +648,7 @@ void loop() {
   const uint32_t period = 1000000 / SIM_HZ;
   uint32_t now = micros();
 
-  if (calStage) simT = now;
+  if (calStage || capMode) simT = now;
   else {
     int n = 0;
     while ((int32_t)(now - simT) >= (int32_t)period && n < 4) {
@@ -628,6 +685,11 @@ void loop() {
   while (Serial.available()) {
     switch (Serial.read()) {
       case 'c': startCal(); break;
+      case 'C': if (!capMode) { vTaskSuspend(renderHandle); delay(30); Serial.setTxTimeoutMs(2000);
+                                newBead(); capStep = 0; capMode = true; } break;
+      case 'X': if (capMode) { capFrame(); capDump(); } break;
+      case 'D': if (capMode) capDump(); break;
+      case 'E': if (capMode) { capMode = false; Serial.setTxTimeoutMs(5); vTaskResume(renderHandle); } break;
       case 'l': setLevel(); break;
       case 'r': newBead(); break;
       case 't': Serial.printf("prof us: forces %u pairs %u visc %u adv %u cons %u tens %u (of %u steps)\n", prof[0], prof[1], prof[2], prof[3], prof[4], prof[5], simSteps);
@@ -637,7 +699,7 @@ void loop() {
     }
   }
 
-  if (millis() - lastReport >= 1000) {
+  if (!capMode && millis() - lastReport >= 1000) {
     lastReport = millis();
     uint32_t st = simSteps, us = simUsAccum, fr = frames, wmax = simUsMax;
     simSteps = 0; simUsAccum = 0; frames = 0; simUsMax = 0;
