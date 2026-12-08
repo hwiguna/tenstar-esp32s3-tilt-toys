@@ -4,10 +4,10 @@ Three physics toys for the **TENSTAR TS-ESP32-S3** board (a clone of the Adafrui
 TFT, with a 240×135 ST7789 IPS display and a QMI8658C accelerometer). Tilt the board and the
 contents of the screen respond to real gravity.
 
-![Liquid bead rolling around the pan, splashing into droplets and merging again](docs/blob.gif)
+![The liquid bead just after a shake: one large blob and a spray of small droplets](docs/blob.png)
 
-*The `blob` build, captured from the device's own renderer (frames dumped over USB serial while a
-scripted tilt-and-shake sequence runs).*
+*The `blob` build right after a shake splits the bead into droplets. Captured from the device's own
+renderer over USB serial.*
 
 | Build | Source | What it is |
 |---|---|---|
@@ -46,8 +46,8 @@ or delete those lines to auto-detect it. The board uses the ESP32-S3's built-in 
 - BOOT short press: new bead
 - Serial (115200): `r` new bead, `l` set level, `c` calibrate the screen axes (then BOOT for
   each bar), `p` print the accelerometer and axes, `t` per-stage timing
-- Capture mode, used to make the animation above: `C` enters it (display paused). Each `X`
-  advances a scripted demo by 1/15 s and sends `FRAME` plus a newline, then 240�135 big-endian
+- Capture mode, used to make the screenshot above: `C` enters it (display paused). Each `X`
+  advances a scripted demo by 1/15 s and sends `FRAME` plus a newline, then 240×135 big-endian
   RGB565 pixels. `D` resends the last frame, and `E` exits.
 
 The axis calibration is shared by all three builds.
