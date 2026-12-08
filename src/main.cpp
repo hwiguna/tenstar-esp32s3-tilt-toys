@@ -444,6 +444,30 @@ static void lcdCmd(uint8_t cmd, const uint8_t *data = nullptr, int len = 0) {
   }
 }
 
+// Black out the controller's whole 320x240 frame memory once. Only our 240x135 window is ever
+// redrawn, so any panel row/column just outside it (offsets differ between panel batches) would
+// otherwise show power-on garbage.
+static void lcdClearRam() {
+  uint8_t ca[4] = {0, 0, 319 >> 8, 319 & 0xFF}, ra[4] = {0, 0, 0, 239};
+  lcdCmd(0x2A, ca, 4);
+  lcdCmd(0x2B, ra, 4);
+  lcdCmd(0x2C);
+  gpio_set_level((gpio_num_t)PIN_DC, 1);
+  memset(dmaBuf[0], 0, SW * LINES_PER_CHUNK * 2);
+  int left = 320 * 240 * 2;
+  while (left > 0) {
+    const int n = left < SW * LINES_PER_CHUNK * 2 ? left : SW * LINES_PER_CHUNK * 2;
+    spi_transaction_t t = {};
+    t.length = n * 8; t.tx_buffer = dmaBuf[0];
+    spi_device_polling_transmit(lcd, &t);
+    left -= n;
+  }
+  uint8_t ca2[4] = {0, X_OFF, (uint8_t)((X_OFF + SW - 1) >> 8), (uint8_t)((X_OFF + SW - 1) & 0xFF)};
+  uint8_t ra2[4] = {0, Y_OFF, 0, (uint8_t)(Y_OFF + SH - 1)};
+  lcdCmd(0x2A, ca2, 4);
+  lcdCmd(0x2B, ra2, 4);
+}
+
 static void lcdInit() {
   spi_bus_config_t bus = {};
   bus.mosi_io_num = PIN_MOSI; bus.miso_io_num = -1; bus.sclk_io_num = PIN_SCLK;
@@ -477,6 +501,7 @@ static void lcdInit() {
     trans[i].length = SW * LINES_PER_CHUNK * 16;
     trans[i].tx_buffer = dmaBuf[i];
   }
+  lcdClearRam();
   pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, 1);
 }
 
